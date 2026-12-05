@@ -44,21 +44,20 @@ def gap_color(v):
     return "color: #1a9850" if v > 0 else "color: #d73027"
 
 
-def find_play(sides, wmin, wmax, reverse=False):
+def is_play(wallets_pct, cash_pct, cash_usd, wmin, wmax, cmax, min_cash):
     """
-    First side that meets all three rules, else None:
-      1) its share of wallets is between wmin and wmax (default 40-49%)
+    A side is a play when ALL of these hold:
+      1) its share of wallets is between wmin and wmax (default 25-49%)
       2) its share of cash is higher than its share of wallets
-      3) the line (implied probability) is at least its share of cash
-         (reverse=True flips this: the line is at most its share of cash)
+      3) its share of cash is no more than cmax (default 51%)
+      4) the cash on that side is at least min_cash (default $500)
     """
-    for s in sides or []:
-        w, c, l = s.get("wallets_pct"), s.get("cash_pct"), s.get("line_pct")
-        if None in (w, c, l):
-            continue
-        if wmin <= w < wmax + 1 and c > w and ((l <= c) if reverse else (l >= c)):
-            return s
-    return None
+    if wallets_pct is None or cash_pct is None or pd.isna(wallets_pct) or pd.isna(cash_pct):
+        return False
+    if cash_usd is None or pd.isna(cash_usd):
+        return False
+    return bool(wmin <= wallets_pct < wmax + 1 and cash_pct > wallets_pct
+                and cash_pct < cmax + 1 and cash_usd >= min_cash)
 
 
 def live_row(row):
@@ -87,8 +86,15 @@ def top_scroll_table(df: pd.DataFrame):
 
 def show_sides(df: pd.DataFrame):
     """The small headline table (line, wallets %, cash %, cash in, value now) + a detail expander."""
-    small = ["Side", "Line", "Wallets", "Wallets %", "Cash in $", "Cash %", "Value now $", "Cash − Line (pts)"]
-    st.dataframe(df[small].style.map(gap_color, subset=["Cash − Line (pts)"]),
+    df = df.copy()
+    df["Play"] = ["✓" if is_play(r["Wallets %"], r["Cash %"], r["Cash in $"], P_WMIN, P_WMAX, P_CMAX, P_MINCASH) else ""
+                  for _, r in df.iterrows()]
+    small = ["Side", "Play", "Line", "Wallets", "Wallets %", "Cash in $", "Cash %", "Value now $", "Cash − Line (pts)"]
+
+    def play_row(row):
+        return ["background-color: rgba(255,215,0,0.45)" if (P_HIGHLIGHT and row["Play"]) else ""] * len(row)
+
+    st.dataframe(df[small].style.apply(play_row, axis=1).map(gap_color, subset=["Cash − Line (pts)"]),
                  hide_index=True, use_container_width=True, column_config=SIDE_CONFIG)
     with st.expander("More columns (line normalised, avg entry, holders' P&L, concentration)"):
         st.dataframe(df, hide_index=True, use_container_width=True, column_config=SIDE_CONFIG)
@@ -121,6 +127,17 @@ with st.sidebar:
     top_n = st.slider("Top holders shown per side", 3, 25, 10)
     hide_decided = st.checkbox("Hide decided games (a side at 99¢ or more)", True,
                                help="Removes markets priced 99¢/1¢ or beyond, which are effectively settled.")
+    st.divider()
+    st.subheader("Play rules (yellow)")
+    P_HIGHLIGHT = st.checkbox("Highlight plays in yellow", True)
+    P_WMIN = st.number_input("Wallets % from", 0, 100, 25)
+    P_WMAX = st.number_input("Wallets % to", 0, 100, 49)
+    P_CMAX = st.number_input("Cash % max", 0, 100, 51)
+    P_MINCASH = st.number_input("Min cash on that side $", 0, 10_000_000, 500, 100)
+    st.caption("A side is a play when its wallets % is in the range, its cash % is higher than its wallets % "
+               "(up to the max), and the cash on that side is at least the minimum. "
+               "These rules apply to both tabs.")
+    st.divider()
     if st.button("Refresh prices now"):
         st.cache_data.clear()
         st.rerun()
@@ -206,9 +223,11 @@ def render_analysis(res: dict):
 
 with tab_game:
     with st.form("game_form"):
-        c1, c2 = st.columns([4, 1])
-        query = c1.text_input("Game", placeholder="e.g. Cavaliers Pelicans  ·  or paste a polymarket.com/event/... link")
-        only_live = c2.checkbox("Live only", False)
+        query = st.text_input("Game", placeholder="e.g. Cavaliers Pelicans  ·  or paste a polymarket.com/event/... link")
+        g_type_labels = st.multiselect("Bet types", ["Moneyline", "Spread", "Over/Under"],
+                                       default=["Moneyline", "Spread", "Over/Under"])
+        g_status_label = st.radio("Games to include", ["All games", "Live only", "Exclude live (not started yet)"],
+                                  horizontal=True)
         o1, o2, o3 = st.columns(3)
         flow = o1.checkbox("Taker/maker flow", True)
         sharp = o2.checkbox("Sharp check (slower)", False)
@@ -217,7 +236,13 @@ with tab_game:
     if go and query.strip():
         try:
             with st.spinner("Searching Polymarket…"):
-                st.session_state["found"] = c_search(query, only_live, hide_decided)
+                kind_map = {"Moneyline": "moneyline", "Spread": "spread", "Over/Under": "total"}
+                g_kinds = {kind_map[t] for t in g_type_labels} or {"moneyline", "spread", "total"}
+                res_found = c_search(query, g_status_label == "Live only", hide_decided)
+                res_found = [m for m in res_found if wd._kind(m) in g_kinds]
+                if g_status_label.startswith("Exclude"):
+                    res_found = [m for m in res_found if not m.get("_event_live")]
+                st.session_state["found"] = res_found
             st.session_state.pop("opened", None)
         except Exception as e:
             st.error(f"Search failed: {e}")
@@ -272,7 +297,7 @@ with tab_scan:
             back = a2.slider("Also show games that started up to (hours ago)", 0, 12, 6)
             depth = a3.slider("Holder depth (pages of 100/side)", 1, 10, 1)
             max_games = a4.slider("Max games", 5, 100, 30)
-            type_labels = st.multiselect("Bet types", ["Moneyline", "Spread", "Over/Under"], default=["Moneyline"],
+            type_labels = st.multiselect("Bet types", ["Moneyline", "Spread", "Over/Under"], default=["Moneyline", "Spread", "Over/Under"],
                                          help="Spread and Over/Under use each game's main (busiest) line.")
             market_types = tuple({"Moneyline": "moneyline", "Spread": "spread", "Over/Under": "total"}[t]
                                  for t in type_labels) or ("moneyline",)
@@ -314,21 +339,9 @@ with tab_scan:
             if report["markets"] > report["analyzed"] + len(report["errors"]) and report["markets"] > 0:
                 st.caption("Raise “Max games” to cover the rest; games with no holders yet are skipped.")
             if not df.empty:
-                k1, k2 = st.columns(2)
-                highlight = k1.checkbox("Highlight plays in yellow", True)
-                reverse = k2.checkbox("Reverse the line rule (line at or below cash %)", False,
-                                      help="Off: line % must be at least the cash %. On: line % must be at or below the cash %, "
-                                           "i.e. the price is lower than the money on that side implies.")
-                with st.expander("Play rules (yellow rows)", expanded=False):
-                    r1, r2 = st.columns(2)
-                    wmin = r1.number_input("Wallets % from", 0, 100, 40)
-                    wmax = r2.number_input("Wallets % to", 0, 100, 49)
-                    st.caption("A side is a play when: its wallets % is in that range, AND its cash % is higher than its "
-                               "wallets %, AND the line % is " + ("at most" if reverse else "at least") + " its cash %.")
-                def row_is_play(r):
-                    one = [{"wallets_pct": r["Wallets %"], "cash_pct": r["Cash %"], "line_pct": r["Line %"]}]
-                    return bool(highlight and find_play(one, wmin, wmax, reverse))
-                df["Play"] = ["✓" if row_is_play(r) else "" for _, r in df.iterrows()]
+                df["Play"] = ["✓" if (P_HIGHLIGHT and is_play(r["Wallets %"], r["Cash %"], r["Cash $"],
+                                                              P_WMIN, P_WMAX, P_CMAX, P_MINCASH)) else ""
+                               for _, r in df.iterrows()]
             if df.empty:
                 st.warning("No games with holder data in that window. Widen the hours or pick more leagues.")
             else:
@@ -357,15 +370,13 @@ with tab_scan:
                 cols = ["Status", "Sport", "League", "Game", "Market", "Starts", "Side", "Play", "Line %", "Wallets %",
                         "Cash %", "Cash − Line (pts)", "Cash $", "Value now $", "Wallets", "Total cash $",
                         "Crowd side", "Crowd ≠ money", "Partial count"]
-                view = st.radio("Table view", ["Interactive (sortable, pinned columns)", "Scrollbar on top"],
+                view = st.radio("Table view", ["Interactive (sortable)", "Scrollbar on top"],
                                 horizontal=True, label_visibility="collapsed")
                 if view.startswith("Scrollbar"):
                     top_scroll_table(v[cols])
                 else:
                   st.dataframe(v[cols].style.apply(live_row, axis=1).map(gap_color, subset=["Cash − Line (pts)"]), hide_index=True,
                                use_container_width=True, height=min(80 + 36 * len(v), 700), column_config={
-                                   "Status": st.column_config.TextColumn(pinned=True),
-                                   "Game": st.column_config.TextColumn(pinned=True),
                                    "Line %": PCT, "Wallets %": PCT, "Cash %": PCT, "Cash − Line (pts)": PTS,
                                                                       "Cash $": MONEY, "Total cash $": MONEY, "Value now $": MONEY, "Wallets": INT})
                 st.caption("Yellow rows are plays, gray rows are live. Each game has one row per side. Cash − Line = its share of cash minus the line's "
