@@ -287,7 +287,7 @@ with tab_scan:
         sports = sorted({l["sport"] for l in leagues})
         with st.form("scan_form"):
             s1, s2 = st.columns(2)
-            pick_sports = s1.multiselect("Sports", sports, default=[x for x in sports if x in ("Basketball", "Football", "Hockey", "Tennis")] or sports[:1])
+            pick_sports = s1.multiselect("Sports", sports, default=[x for x in sports if x in ("Basketball", "Football", "Tennis")] or sports[:1])
             league_opts = [l for l in leagues if l["sport"] in pick_sports] if pick_sports else leagues
             pick_leagues = s2.multiselect("Leagues (blank = all in the chosen sports)",
                                           [f"{l['sport']} · {l['league']}" for l in league_opts])
@@ -296,7 +296,7 @@ with tab_scan:
             ahead = a1.slider("Show games starting in the next (hours)", 1, 72, 24)
             back = a2.slider("Also show games that started up to (hours ago)", 0, 12, 6)
             depth = a3.slider("Holder depth (pages of 100/side)", 1, 10, 1)
-            max_games = a4.slider("Max games", 5, 100, 30)
+            max_games = a4.slider("Max games", 5, 100, 100)
             type_labels = st.multiselect("Bet types", ["Moneyline", "Spread", "Over/Under"], default=["Moneyline", "Spread", "Over/Under"],
                                          help="Spread and Over/Under use each game's main (busiest) line.")
             market_types = tuple({"Moneyline": "moneyline", "Spread": "spread", "Over/Under": "total"}[t]
@@ -308,7 +308,7 @@ with tab_scan:
             deepen = d1.checkbox("Take a closer look at the biggest games", True,
                                  help="After the quick scan, re-reads the games with the most money on them, "
                                       "counting far more holders so their wallet counts and cash totals are fuller.")
-            deepen_n = d2.slider("How many of the biggest games", 1, 15, 5)
+            deepen_n = d2.slider("How many of the biggest games", 1, 50, 15)
             run = st.form_submit_button("Scan", type="primary")
 
         if run:
@@ -348,7 +348,7 @@ with tab_scan:
                 f1, f2, f3 = st.columns(3)
                 only_div = f1.checkbox("Only crowd ≠ money")
                 only_plays = f1.checkbox("Only plays (yellow)")
-                min_cash = f2.number_input("Min total cash $", 0, 10_000_000, 0, 1000)
+                min_cash = f2.number_input("Min total cash $", 0, 10_000_000, 1000, 1000)
                 sort_by = f3.selectbox("Sort by", ["Live first, then cash", "Biggest |cash − line|", "Most cash",
                                                    "Cash %", "Wallets %"])
                 v = df.copy()
