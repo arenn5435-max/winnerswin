@@ -876,6 +876,20 @@ def scan_games(leagues: list, hours_ahead: float = 24, hours_back: float = 8, de
         events = [e for e in events if not is_live(e)]
     report["events"] = len(events)
 
+    df, items = scan_events(events, report, depth_pages=depth_pages, min_shares=min_shares, max_games=max_games,
+                            workers=workers, tz=tz, progress=progress, deepen_top=deepen_top,
+                            deepen_pages=deepen_pages, market_types=market_types, hide_decided=hide_decided)
+    return df, items, report
+
+
+def scan_events(events: list, report: dict, depth_pages: int = 1, min_shares: float = 1.0, max_games: int = 40,
+                workers: int = 8, tz: str = DEFAULT_TZ, progress=None, deepen_top: int = 0, deepen_pages: int = 10,
+                market_types=("moneyline",), hide_decided: bool = True):
+    """
+    Turn a list of events into the scan table (one row per side). Shared by the league scan and the
+    single-game search so both produce identical results. Updates `report` and returns (DataFrame, items).
+    """
+    progress = progress or (lambda done, total, text: None)
     far = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
     events.sort(key=lambda e: (not is_live(e), event_start(e) or far))
     tasks = [(ev, m) for ev in events for m in pick_markets(ev, market_types)]
@@ -937,4 +951,65 @@ def scan_games(leagues: list, hours_ahead: float = 24, hours_back: float = 8, de
                 flat.append({**g, **sd})
                 flat_items.append(item)
         df, items = pd.DataFrame(flat), flat_items
+    return df, items
+
+
+def search_events(query: str, only_live: bool = False, limit_per_type: int = 10) -> list:
+    """Like search_games but returns whole events (needed to build scan-style rows)."""
+    q = query.strip()
+    link = re.search(r"polymarket\.com/(?:[^\s?#]*/)?(?:event|sports/[^/\s?#]+|[a-z]{2}/sports/[^/\s?#]+)/([^/?#\s]+)", q)
+    if not link and "polymarket.com/" in q:
+        link = re.search(r"polymarket\.com/.*?/([^/?#\s]+)/?(?:[?#].*)?$", q)
+    events = []
+    if link:
+        slug = link.group(1)
+        try:
+            got = _gamma("/events", {"slug": slug})
+            events = got if isinstance(got, list) else [got]
+        except Exception:
+            events = []
+        events = [e for e in events if e]
+        if not events:
+            q = re.sub(r"[-_]+", " ", re.sub(r"\b20\d\d \d\d \d\d\b", "", re.sub(r"[-_]+", " ", slug).strip())).strip()
+    if not events:
+        data = _gamma("/public-search", {
+            "q": q, "limit_per_type": limit_per_type, "events_status": "active",
+            "search_tags": "false", "search_profiles": "false",
+        })
+        events = data.get("events") or []
+    events = [e for e in events if not (e.get("closed") or e.get("ended"))]
+    if only_live:
+        events = [e for e in events if is_live(e)]
+    return events
+
+
+def _event_league(ev: dict) -> dict:
+    """Best-effort sport / league labels for an event found by text search."""
+    labels = [t.get("label") for t in (ev.get("tags") or []) if isinstance(t, dict) and t.get("label")
+              and str(t["label"]).lower() not in ("sports", "games", "all")]
+    sport = labels[0] if labels else "—"
+    league = labels[1] if len(labels) > 1 else (labels[0] if labels else (ev.get("seriesSlug") or "—"))
+    return {"sport": sport, "league": league, "league_tag": None}
+
+
+def scan_search(query: str, status: str = "all", depth_pages: int = 1, min_shares: float = 1.0,
+                max_games: int = 100, workers: int = 8, tz: str = DEFAULT_TZ, progress=None,
+                deepen_top: int = 0, deepen_pages: int = 10, market_types=("moneyline", "spread", "total"),
+                hide_decided: bool = True):
+    """
+    Single-game lookup that returns exactly what the league scan returns: the same table, the same
+    bet-type choices (moneyline / spread / over-under), the same status filter. Returns (df, items, report).
+    """
+    report = {"leagues": 0, "events": 0, "markets": 0, "analyzed": 0, "errors": []}
+    events = search_events(query, only_live=(status == "live"))
+    for ev in events:
+        ev["_league"] = _event_league(ev)
+    if status == "live":
+        events = [e for e in events if is_live(e)]
+    elif status == "upcoming":
+        events = [e for e in events if not is_live(e)]
+    report["events"] = len(events)
+    df, items = scan_events(events, report, depth_pages=depth_pages, min_shares=min_shares, max_games=max_games,
+                            workers=workers, tz=tz, progress=progress, deepen_top=deepen_top,
+                            deepen_pages=deepen_pages, market_types=market_types, hide_decided=hide_decided)
     return df, items, report

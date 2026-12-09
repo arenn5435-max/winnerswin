@@ -100,6 +100,62 @@ def show_sides(df: pd.DataFrame):
         st.dataframe(df, hide_index=True, use_container_width=True, column_config=SIDE_CONFIG)
 
 
+def render_scan_results(df, items, key, goto_msg):
+    """The scan results table + filters + 'open full analysis'. Used by BOTH tabs so results are identical."""
+    if df.empty:
+        st.warning("No games with holder data found.")
+        return
+    df = df.copy()
+    df["Play"] = ["✓" if (P_HIGHLIGHT and is_play(r["Wallets %"], r["Cash %"], r["Cash $"],
+                                                  P_WMIN, P_WMAX, P_CMAX, P_MINCASH)) else ""
+                  for _, r in df.iterrows()]
+    f1, f2, f3 = st.columns(3)
+    only_div = f1.checkbox("Only crowd ≠ money", key=f"{key}_div")
+    only_plays = f1.checkbox("Only plays (yellow)", key=f"{key}_plays")
+    min_cash = f2.number_input("Min total cash $", 0, 10_000_000, 1000, 1000, key=f"{key}_mincash")
+    sort_by = f3.selectbox("Sort by", ["Live first, then cash", "Biggest |cash − line|", "Most cash",
+                                       "Cash %", "Wallets %"], key=f"{key}_sort")
+    v = df.copy()
+    v["_i"] = range(len(v))
+    if only_plays:
+        v = v[v["Play"] != ""]
+    if only_div:
+        v = v[v["Crowd ≠ money"]]
+    v = v[v["Total cash $"] >= min_cash]
+    if sort_by == "Biggest |cash − line|":
+        v = v.reindex(v["Cash − Line (pts)"].abs().sort_values(ascending=False).index)
+    elif sort_by == "Most cash":
+        v = v.sort_values("Total cash $", ascending=False)
+    elif sort_by == "Cash %":
+        v = v.sort_values("Cash %", ascending=False)
+    elif sort_by == "Wallets %":
+        v = v.sort_values("Wallets %", ascending=False)
+
+    cols = ["Status", "Sport", "League", "Game", "Market", "Starts", "Side", "Play", "Line %", "Wallets %",
+            "Cash %", "Cash − Line (pts)", "Cash $", "Value now $", "Wallets", "Total cash $",
+            "Crowd side", "Crowd ≠ money", "Partial count"]
+    view = st.radio("Table view", ["Interactive (sortable)", "Scrollbar on top"],
+                    horizontal=True, label_visibility="collapsed", key=f"{key}_view")
+    if view.startswith("Scrollbar"):
+        top_scroll_table(v[cols])
+    else:
+        st.dataframe(v[cols].style.apply(live_row, axis=1).map(gap_color, subset=["Cash − Line (pts)"]),
+                     hide_index=True, use_container_width=True, height=min(80 + 36 * len(v), 700),
+                     column_config={"Line %": PCT, "Wallets %": PCT, "Cash %": PCT, "Cash − Line (pts)": PTS,
+                                    "Cash $": MONEY, "Total cash $": MONEY, "Value now $": MONEY, "Wallets": INT})
+    st.caption("Yellow rows are plays, gray rows are live. Each game has one row per side. Cash − Line = its share of cash minus the line's "
+               "implied probability (positive: more money than the price implies). "
+               "“Partial count” = holder depth cut off, so wallet counts are lower bounds.")
+    st.download_button("Download results (CSV)", v[cols].to_csv(index=False), f"{key}.csv", "text/csv", key=f"{key}_dl")
+    if not v.empty:
+        pick = st.selectbox("Open a game in the analyzer", v["_i"], key=f"{key}_pick",
+                            format_func=lambda i: f"{df.loc[i, 'Game']} · {df.loc[i, 'Side']} ({df.loc[i, 'Market']})")
+        if st.button("Open full analysis", key=f"{key}_open"):
+            st.session_state["from_scan"] = items[pick]["market"]
+            if goto_msg:
+                st.success(goto_msg)
+
+
 # ---------- cached data calls ----------
 @st.cache_data(ttl=120, show_spinner=False)
 def c_search(query, only_live, hide_decided):
@@ -225,50 +281,60 @@ with tab_game:
     with st.form("game_form"):
         query = st.text_input("Game", placeholder="e.g. Cavaliers Pelicans  ·  or paste a polymarket.com/event/... link")
         g_type_labels = st.multiselect("Bet types", ["Moneyline", "Spread", "Over/Under"],
-                                       default=["Moneyline", "Spread", "Over/Under"])
+                                       default=["Moneyline", "Spread", "Over/Under"],
+                                       help="Spread and Over/Under use each game's main (busiest) line.")
         g_status_label = st.radio("Games to include", ["All games", "Live only", "Exclude live (not started yet)"],
                                   horizontal=True)
-        o1, o2, o3 = st.columns(3)
-        flow = o1.checkbox("Taker/maker flow", True)
-        sharp = o2.checkbox("Sharp check (slower)", False)
-        go = o3.form_submit_button("Find game", type="primary")
+        g1, g2 = st.columns(2)
+        g_depth = g1.slider("Holder depth (pages of 100/side)", 1, 10, 1)
+        g_deepen = g2.checkbox("Take a closer look at the biggest games", True,
+                               help="After the quick read, re-reads the markets with the most money on them at a much deeper holder depth.")
+        g_sharp = st.checkbox("Sharp check when opening full analysis (slower)", False)
+        go = st.form_submit_button("Find game", type="primary")
 
     if go and query.strip():
+        g_types = tuple({"Moneyline": "moneyline", "Spread": "spread", "Over/Under": "total"}[t]
+                        for t in g_type_labels) or ("moneyline", "spread", "total")
+        g_status = {"All games": "all", "Live only": "live"}.get(g_status_label, "upcoming")
+        gbar = st.progress(0.0, text="Searching Polymarket…")
+
+        def gprog(done, total, text):
+            gbar.progress(min(done / max(total, 1), 1.0), text=f"{text}: {done}/{total}")
+
         try:
-            with st.spinner("Searching Polymarket…"):
-                kind_map = {"Moneyline": "moneyline", "Spread": "spread", "Over/Under": "total"}
-                g_kinds = {kind_map[t] for t in g_type_labels} or {"moneyline", "spread", "total"}
-                res_found = c_search(query, g_status_label == "Live only", hide_decided)
-                res_found = [m for m in res_found if wd._kind(m) in g_kinds]
-                if g_status_label.startswith("Exclude"):
-                    res_found = [m for m in res_found if not m.get("_event_live")]
-                st.session_state["found"] = res_found
-            st.session_state.pop("opened", None)
+            gdf, gitems, greport = wd.scan_search(query, status=g_status, depth_pages=g_depth, min_shares=min_shares,
+                                                  max_games=100, tz=tz, progress=gprog,
+                                                  deepen_top=15 if g_deepen else 0, market_types=g_types,
+                                                  hide_decided=hide_decided)
+            st.session_state["game_scan"] = (gdf, gitems, greport, dt.datetime.now(dt.timezone.utc))
+            st.session_state["game_sharp"] = g_sharp
+            st.session_state.pop("from_scan", None)
         except Exception as e:
             st.error(f"Search failed: {e}")
+        gbar.empty()
 
-    found = st.session_state.get("found")
-    if found is not None and not found:
-        st.warning("No open markets matched. Try just a team name, or paste the event link.")
-    if found:
-        labels = [wd.market_label(m) for m in found]
-        choice = st.selectbox("Market", range(len(found)), format_func=lambda i: labels[i])
-        if st.button("Analyze", type="primary") or st.session_state.get("opened") == choice:
-            st.session_state["opened"] = choice
-            try:
-                with st.spinner("Reading holders and trades… (big games can take a minute)"):
-                    res = c_analyze(found[choice], min_shares, pages, flow, sharp, top_n, tz)
-                render_analysis(res)
-            except Exception as e:
-                st.error(f"Analysis failed: {e}")
+    gscan = st.session_state.get("game_scan")
+    if gscan:
+        gdf, gitems, greport, gwhen = gscan
+        st.caption(f"{greport['events']} games found · {greport['analyzed']} markets analysed "
+                   f"(of {greport['markets']}) · {wd.fmt_local(gwhen, tz)}")
+        if gdf.empty:
+            st.warning("No open markets with holder data matched. Try just a team name, or paste the event link.")
+        else:
+            render_scan_results(gdf, gitems, "game", None)
+        if greport["errors"]:
+            with st.expander(f"Diagnostics ({len(greport['errors'])} errors)"):
+                for e in greport["errors"][:50]:
+                    st.text(e)
 
-    # a game opened from the scan tab
+    # full analysis of a game opened from either tab
     if st.session_state.get("from_scan"):
         st.divider()
-        st.caption("Opened from the scan")
+        st.caption("Full analysis")
         try:
             with st.spinner("Loading…"):
-                render_analysis(c_analyze(st.session_state["from_scan"], min_shares, pages, True, False, top_n, tz))
+                render_analysis(c_analyze(st.session_state["from_scan"], min_shares, pages, True,
+                                          bool(st.session_state.get("game_sharp")), top_n, tz))
         except Exception as e:
             st.error(f"Analysis failed: {e}")
 
@@ -338,58 +404,7 @@ with tab_scan:
                        f"{report['analyzed']} analysed (of {report['markets']} markets) · {wd.fmt_local(when, tz)}")
             if report["markets"] > report["analyzed"] + len(report["errors"]) and report["markets"] > 0:
                 st.caption("Raise “Max games” to cover the rest; games with no holders yet are skipped.")
-            if not df.empty:
-                df["Play"] = ["✓" if (P_HIGHLIGHT and is_play(r["Wallets %"], r["Cash %"], r["Cash $"],
-                                                              P_WMIN, P_WMAX, P_CMAX, P_MINCASH)) else ""
-                               for _, r in df.iterrows()]
-            if df.empty:
-                st.warning("No games with holder data in that window. Widen the hours or pick more leagues.")
-            else:
-                f1, f2, f3 = st.columns(3)
-                only_div = f1.checkbox("Only crowd ≠ money")
-                only_plays = f1.checkbox("Only plays (yellow)")
-                min_cash = f2.number_input("Min total cash $", 0, 10_000_000, 1000, 1000)
-                sort_by = f3.selectbox("Sort by", ["Live first, then cash", "Biggest |cash − line|", "Most cash",
-                                                   "Cash %", "Wallets %"])
-                v = df.copy()
-                v["_i"] = range(len(v))
-                if only_plays:
-                    v = v[v["Play"] != ""]
-                if only_div:
-                    v = v[v["Crowd ≠ money"]]
-                v = v[v["Total cash $"] >= min_cash]
-                if sort_by == "Biggest |cash − line|":
-                    v = v.reindex(v["Cash − Line (pts)"].abs().sort_values(ascending=False).index)
-                elif sort_by == "Most cash":
-                    v = v.sort_values("Total cash $", ascending=False)
-                elif sort_by == "Cash %":
-                    v = v.sort_values("Cash %", ascending=False)
-                elif sort_by == "Wallets %":
-                    v = v.sort_values("Wallets %", ascending=False)
-
-                cols = ["Status", "Sport", "League", "Game", "Market", "Starts", "Side", "Play", "Line %", "Wallets %",
-                        "Cash %", "Cash − Line (pts)", "Cash $", "Value now $", "Wallets", "Total cash $",
-                        "Crowd side", "Crowd ≠ money", "Partial count"]
-                view = st.radio("Table view", ["Interactive (sortable)", "Scrollbar on top"],
-                                horizontal=True, label_visibility="collapsed")
-                if view.startswith("Scrollbar"):
-                    top_scroll_table(v[cols])
-                else:
-                  st.dataframe(v[cols].style.apply(live_row, axis=1).map(gap_color, subset=["Cash − Line (pts)"]), hide_index=True,
-                               use_container_width=True, height=min(80 + 36 * len(v), 700), column_config={
-                                   "Line %": PCT, "Wallets %": PCT, "Cash %": PCT, "Cash − Line (pts)": PTS,
-                                                                      "Cash $": MONEY, "Total cash $": MONEY, "Value now $": MONEY, "Wallets": INT})
-                st.caption("Yellow rows are plays, gray rows are live. Each game has one row per side. Cash − Line = its share of cash minus the line's "
-                           "implied probability (positive: more money than the price implies). "
-                           "“Partial count” = holder depth cut off, so wallet counts are lower bounds.")
-                st.download_button("Download scan (CSV)", v[cols].to_csv(index=False), "scan.csv", "text/csv")
-
-                if not v.empty:
-                    pick = st.selectbox("Open a game in the analyzer", v["_i"],
-                                        format_func=lambda i: f"{df.loc[i, 'Game']} · {df.loc[i, 'Side']} ({df.loc[i, 'Market']})")
-                    if st.button("Open full analysis"):
-                        st.session_state["from_scan"] = items[pick]["market"]
-                        st.success("Loaded. Switch to the “Analyze a game” tab.")
+            render_scan_results(df, items, "scan", "Loaded. Switch to the “Analyze a game” tab.")
             if report.get("debug"):
                 with st.expander("Why each game was counted as live or upcoming (send me this if a game is wrong)"):
                     st.dataframe(pd.DataFrame(report["debug"]), hide_index=True, use_container_width=True)
