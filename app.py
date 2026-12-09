@@ -153,6 +153,19 @@ def render_scan_results(df, items, key, goto_msg):
     if only_div:
         v = v[v["Crowd ≠ money"]]
     v = v[v["Total cash $"] >= min_cash]
+    n_all, n_shown = len(df), len(v)
+    if v.empty:
+        reasons = []
+        if only_div:
+            reasons.append("crowd and money are on the same side in every market")
+        if only_plays:
+            reasons.append("no side passes the play rules")
+        if min_cash:
+            reasons.append(f"total cash is under ${min_cash:,.0f}")
+        st.warning("Nothing left after your filters (" + "; ".join(reasons or ["no rows"]) + "). "
+                   "Untick a filter to see all %d rows." % n_all)
+        return
+    st.caption(f"Showing {n_shown} of {n_all} rows after filters.")
     if sort_by == "Biggest |cash − line|":
         v = v.reindex(v["Cash − Line (pts)"].abs().sort_values(ascending=False).index)
     elif sort_by == "Most cash":
