@@ -60,6 +60,37 @@ def is_play(wallets_pct, cash_pct, cash_usd, wmin, wmax, cmax, min_cash):
                 and cash_pct < cmax + 1 and cash_usd >= min_cash)
 
 
+def play_misses(wallets_pct, cash_pct, cash_usd, wmin, wmax, cmax, min_cash):
+    """List the play rules a side fails (empty list = it is a play)."""
+    miss = []
+    if not (wmin <= wallets_pct < wmax + 1):
+        miss.append(f"wallets {wallets_pct:.0f}% is outside {wmin}-{wmax}%")
+    if not (cash_pct > wallets_pct):
+        miss.append(f"cash {cash_pct:.0f}% is not higher than wallets {wallets_pct:.0f}%")
+    if not (cash_pct < cmax + 1):
+        miss.append(f"cash {cash_pct:.0f}% is above the {cmax}% max")
+    if not (cash_usd >= min_cash):
+        miss.append(f"cash ${cash_usd:,.0f} is under ${min_cash:,.0f}")
+    return miss
+
+
+def show_pick(sides):
+    """Pick a side the same way the scan does: a side that passes every play rule."""
+    plays, notes = [], []
+    for sd in sides:
+        miss = play_misses(sd["wallet_pct"], sd["cash_pct"], sd["cash"], P_WMIN, P_WMAX, P_CMAX, P_MINCASH)
+        if not miss:
+            plays.append(sd)
+        else:
+            notes.append(f"**{sd['Side']}**: " + "; ".join(miss))
+    if plays:
+        for sd in plays:
+            st.success(f"✅ PLAY: **{sd['Side']}** · {sd['wallet_pct']:.0f}% of wallets, {sd['cash_pct']:.0f}% of cash "
+                       f"(${sd['cash']:,.0f}), line {wd.line_text(sd['price'])}")
+    else:
+        st.warning("No play on this market. " + "  \n".join(notes))
+
+
 def live_row(row):
     """Light gray wash across the whole row for live games (works in light and dark themes)."""
     if row.get("Play"):
@@ -235,6 +266,8 @@ def render_analysis(res: dict):
         for c, s in zip(cols, sides):
             c.metric(s["Side"], wd.line_text(s["price"]),
                      f"${s['cash']:,.0f} cash · {s['wallets']:,} wallets", delta_color="off")
+    if sides:
+        show_pick(sides)
     if res["verdict"]:
         st.info(res["verdict"])
 
